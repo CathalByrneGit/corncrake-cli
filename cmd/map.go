@@ -1,152 +1,182 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/spf13/pflag"
 
-	ehecs "github.com/CathalByrneGit/corncrake-sdk"
+	corncrake "github.com/CathalByrneGit/corncrake-sdk"
 	"github.com/CathalByrneGit/corncrake-sdk/tenant"
+
 	"github.com/CathalByrneGit/corncrake-cli/tui"
 )
 
-// RunMap implements: corncrake-cli map <file> [flags]
+// RunMap implements: corncrake-cli map <file>
 func RunMap(args []string) error {
-	fs := pflag.NewFlagSet("map", pflag.ContinueOnError)
-	tenantID    := fs.String("tenant", "cso-ehecs", "Tenant scheme ID")
-	outFile     := fs.String("out", "mapping.json", "Output mapping file path")
-	overrides   := fs.StringArray("set", nil, "Override: TargetField=SourceColumn (repeatable)")
-	interactive := fs.Bool("interactive", false, "Launch interactive TUI mapper")
-	fs.Usage = func() {
-		fmt.Print(`Usage: corncrake-cli map <file.csv> [flags]
+	fs := flags("map", `Usage: corncrake-cli map <file> --tenant <id> [flags]
 
-Auto-maps source CSV columns to EHECS fields using Jaro-Winkler similarity.
-Saves a mapping.json you can review and pass to validate/export/submit.
+Matches the file's headings to the return's fields and saves the result. Check
+it: a heading with no convincing match is left for you to set.
 
-FLAGS
-`)
-		fs.PrintDefaults()
-		fmt.Print(`
-EXAMPLES
-  corncrake-cli map payroll.csv
-  corncrake-cli map payroll.csv --interactive
-  corncrake-cli map payroll.csv --set "GrossEarnings=total_gross_pay"
-`)
-	}
-
+  corncrake-cli map payroll.csv --set BasicPay=salary_q1`)
+	id := fs.String("tenant", "cso-ehecs", "Return to prepare (see 'corncrake-cli tenants')")
+	out := fs.String("out", "mapping.json", "Where to save the mapping")
+	set := fs.StringArray("set", nil, "Set a field by hand: Field=Column (repeatable)")
+	interactive := fs.Bool("interactive", false, "Edit the mapping on screen")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() < 1 {
-		fs.Usage()
-		return fmt.Errorf("input file is required")
+	if fs.NArg() != 1 {
+		return errors.New("give one input file")
 	}
-	file := fs.Arg(0)
-
-	cfg := tenant.Get(*tenantID)
-	if cfg == nil {
-		return fmt.Errorf("unknown tenant %q — run 'corncrake-cli tenants' to list available tenants", *tenantID)
-	}
-
-	f, err := os.Open(file)
-	if err != nil {
-		return fmt.Errorf("opening %s: %w", file, err)
-	}
-	defer f.Close()
-
-	plan, err := ehecs.AutoMap(f, *tenantID)
+	cfg, err := tenant.Find(*id)
 	if err != nil {
 		return err
 	}
-	plan.SourceFile = file
-
-	if len(*overrides) > 0 {
-		ehecs.ApplyOverrides(plan, parseOverrides(*overrides))
+	f, err := os.Open(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	plan, err := corncrake.AutoMap(f, *id)
+	if err != nil {
+		return err
+	}
+	plan.SourceFile = fs.Arg(0)
+	overrides := map[string]string{}
+	for _, s := range *set {
+		field, col, ok := strings.Cut(s, "=")
+		if !ok {
+			return fmt.Errorf("--set %q should look like Field=Column", s)
+		}
+		overrides[strings.TrimSpace(field)] = strings.TrimSpace(col)
+	}
+	if err := corncrake.ApplyOverrides(plan, overrides); err != nil {
+		return err
 	}
 
-	// ── Interactive TUI path ──────────────────────────────────────────────────
 	if *interactive {
-		model := tui.NewMapModel(plan, cfg, *outFile)
-		p := tea.NewProgram(model, tea.WithAltScreen())
-		final, err := p.Run()
+		final, err := tea.NewProgram(tui.NewMapModel(plan, cfg, *out), tea.WithAltScreen()).Run()
 		if err != nil {
-			return fmt.Errorf("TUI error: %w", err)
+			return err
 		}
-		result := final.(tui.MapModel).Result()
-		if !result.Saved {
-			printWarn("Mapping not saved (quit without saving).")
+		r := final.(tui.MapModel).Result()
+		if !r.Saved {
+			warn("Nothing saved.")
 			return nil
 		}
-		plan = result.Plan
-		if err := saveMappingFile(plan, result.OutFile); err != nil {
-			return fmt.Errorf("saving mapping file: %w", err)
-		}
-		printOK(fmt.Sprintf("Mapping saved to %s", result.OutFile))
-		return nil
+		plan = r.Plan
 	}
 
-	// ── Non-interactive (existing behaviour) ──────────────────────────────────
-	printHeader(fmt.Sprintf("Column mapping — %s", *tenantID))
-	fmt.Println()
-
-	for _, field := range cfg.FieldSchema {
-		var assigned *string
-		var score float64
-		var auto bool
+	header("%s", cfg.Name)
+	used, missing := map[string]bool{}, 0
+	for _, field := range cfg.Fields {
+		line := ""
 		for _, a := range plan.Assignments {
 			if a.TargetField == field.ID {
-				assigned = &a.SourceColumn
-				score = a.Score
-				auto = a.AutoMatched
-				break
+				used[a.SourceColumn] = true
+				how := "set by you"
+				if a.AutoMatched {
+					how = fmt.Sprintf("%.0f%% match", a.Score*100)
+				}
+				line = fmt.Sprintf("%-18s ← %s (%s)", field.ID, a.SourceColumn, how)
 			}
 		}
-
-		required := ""
-		if field.Required {
-			required = colour(colRed, " [required]")
-		}
-
-		if assigned != nil {
-			matchType := "manual"
-			if auto {
-				matchType = fmt.Sprintf("auto %.0f%%", score*100)
-			}
-			printOK(fmt.Sprintf("%-20s ← %-25s (%s)%s",
-				field.ID, *assigned, matchType, required))
-		} else {
-			if field.Required {
-				printErr(fmt.Sprintf("%-20s ← %-25s%s", field.ID, "(unmapped)", required))
-			} else {
-				printInfo(fmt.Sprintf("  %-20s ← (unmapped — optional)", field.ID))
-			}
+		switch {
+		case line != "":
+			good("%s", line)
+		case field.Required:
+			missing++
+			bad("%-18s ← no column (required): %s", field.ID, field.Label)
+		default:
+			say("    %-18s ← no column (optional)", field.ID)
 		}
 	}
-
-	fmt.Println()
-	if err := saveMappingFile(plan, *outFile); err != nil {
-		return fmt.Errorf("saving mapping file: %w", err)
+	var unused []string
+	for _, c := range plan.Columns {
+		if !used[c] && c != "" {
+			unused = append(unused, c)
+		}
 	}
-	printOK(fmt.Sprintf("Mapping saved to %s", *outFile))
+	if len(unused) > 0 {
+		say("\n  Columns not used: %s", strings.Join(unused, ", "))
+	}
+	if err := saveMapping(plan, *out); err != nil {
+		return err
+	}
+	say("")
+	good("Mapping saved to %s", *out)
+	if missing > 0 {
+		warn("%d required field(s) have no column. Use --set or --interactive.", missing)
+	}
+	return nil
+}
 
-	unmapped := plan.Unmapped()
-	for _, u := range unmapped {
-		if fd := findField(cfg.FieldSchema, u); fd != nil && fd.Required {
-			fmt.Println()
-			printWarn("Some required fields are unmapped. Use --interactive or --set to fix.")
-			break
+// RunTenants implements: corncrake-cli tenants
+func RunTenants(args []string) error {
+	fs := flags("tenants", "Usage: corncrake-cli tenants [flags]\n\nLists the returns this program can prepare.")
+	verbose := fs.Bool("verbose", false, "Also list each return's fields")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	for _, id := range tenant.List() {
+		c := tenant.Get(id)
+		header("%s", id)
+		reports := "individual rows"
+		if c.ReportsTotals() {
+			reports = "totals only; rows stay on this computer"
+		}
+		say("  %s\n  Based on: %s\n  Period:   %s\n  Reports:  %s\n  File:     .%s\n", c.Name, c.Version, c.PeriodKind, reports, c.FileExtension)
+		if *verbose {
+			for _, f := range c.Fields {
+				req := ""
+				if f.Required {
+					req = " (required)"
+				}
+				say("    %-28s %s%s", f.ID, f.Label, req)
+			}
+			say("")
 		}
 	}
 	return nil
 }
 
-func findField(fields []tenant.FieldDef, id string) *tenant.FieldDef {
-	for i := range fields {
-		if fields[i].ID == id {
-			return &fields[i]
-		}
+// RunInputs implements: corncrake-cli inputs
+func RunInputs(args []string) error {
+	fs := flags("inputs", `Usage: corncrake-cli inputs --tenant <id> [flags]
+
+Writes a file for details that are not in payroll, such as the company name or
+job vacancies. Fill it in and pass it to validate, export and submit with
+--inputs. Figures go under "totals", and replace any worked out from the rows.`)
+	id := fs.String("tenant", "cso-ehecs", "Return to prepare")
+	out := fs.String("out", "inputs.json", "File to write")
+	force := fs.Bool("force", false, "Replace the file if it exists")
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
+	cfg, err := tenant.Find(*id)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(*out); err == nil && !*force {
+		return fmt.Errorf("%s exists: use --force to replace it", *out)
+	}
+	in := inputsFile{TenantID: cfg.ID, Info: map[string]string{}, Totals: map[string]float64{}}
+	header("Details for %s", cfg.ID)
+	for _, d := range cfg.Info {
+		in.Info[d.ID] = ""
+		say("    %-20s %s", d.ID, d.Label)
+	}
+	if len(cfg.Totals) > 0 {
+		say("\n  Figures you can give under \"totals\":\n    %s", strings.Join(cfg.Totals, " "))
+	}
+	if err := writeJSON(*out, in); err != nil {
+		return err
+	}
+	say("")
+	good("Saved to %s", *out)
 	return nil
 }

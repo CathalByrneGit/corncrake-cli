@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -30,9 +31,9 @@ type MapModel struct {
 	height int
 
 	// Navigation
-	cursor   int  // which field row is selected
-	inDrop   bool // dropdown is open
-	dropIdx  int  // selected item in dropdown
+	cursor  int  // which field row is selected
+	inDrop  bool // dropdown is open
+	dropIdx int  // selected item in dropdown
 
 	// Dropdown candidates for the current row — sorted by score desc
 	dropItems []dropItem
@@ -75,7 +76,7 @@ func (m MapModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m MapModel) updateTable(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	fields := m.cfg.FieldSchema
+	fields := m.cfg.Fields
 	switch msg.String() {
 	case "q", "ctrl+c":
 		m.done = true
@@ -126,7 +127,7 @@ func (m MapModel) updateDropdown(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "enter", " ":
-		field := m.cfg.FieldSchema[m.cursor].ID
+		field := m.cfg.Fields[m.cursor].ID
 		if m.dropIdx == 0 {
 			// Index 0 = unmapped — clear the assignment
 			m.removeAssignment(field)
@@ -148,7 +149,7 @@ func (m MapModel) View() string {
 	var b strings.Builder
 
 	// Title bar
-	title := StyleTitle.Render("  EHECS Column Mapper")
+	title := StyleTitle.Render("  Column Mapper")
 	subtitle := StyleSubtitle.Render(fmt.Sprintf("  %s  ·  %s", m.cfg.Name, m.outFile))
 	b.WriteString(lipgloss.JoinHorizontal(lipgloss.Top, title, subtitle))
 	b.WriteString("\n\n")
@@ -172,14 +173,14 @@ func (m MapModel) renderTable() string {
 	// Header
 	header := lipgloss.NewStyle().Foreground(colTeal).Bold(true).Render(
 		fmt.Sprintf("  %-22s  %-28s  %s  %s",
-			"EHECS FIELD", "SOURCE COLUMN", "MATCH", "REQ"),
+			"FIELD", "SOURCE COLUMN", "MATCH", "REQ"),
 	)
 	b.WriteString(header)
 	b.WriteString("\n")
 	b.WriteString(StyleRowDim.Render("  " + strings.Repeat("─", 72)))
 	b.WriteString("\n")
 
-	for i, field := range m.cfg.FieldSchema {
+	for i, field := range m.cfg.Fields {
 		assignment := m.assignmentFor(field.ID)
 
 		// Field label
@@ -215,7 +216,7 @@ func (m MapModel) renderTable() string {
 }
 
 func (m MapModel) renderDropdown() string {
-	field := m.cfg.FieldSchema[m.cursor]
+	field := m.cfg.Fields[m.cursor]
 	var b strings.Builder
 
 	b.WriteString(lipgloss.NewStyle().
@@ -276,21 +277,16 @@ func (m MapModel) assignmentFor(fieldID string) *mapper.ColumnMapping {
 	return nil
 }
 
+// setAssignment gives the column to this field and takes it from any other: one
+// column feeding two fields would count its figures twice.
 func (m *MapModel) setAssignment(fieldID, col string, score float64) {
-	for i := range m.plan.Assignments {
-		if m.plan.Assignments[i].TargetField == fieldID {
-			m.plan.Assignments[i].SourceColumn = col
-			m.plan.Assignments[i].Score = score
-			m.plan.Assignments[i].AutoMatched = false
-			return
+	kept := make([]mapper.ColumnMapping, 0, len(m.plan.Assignments)+1)
+	for _, a := range m.plan.Assignments {
+		if a.TargetField != fieldID && a.SourceColumn != col {
+			kept = append(kept, a)
 		}
 	}
-	m.plan.Assignments = append(m.plan.Assignments, mapper.ColumnMapping{
-		TargetField:  fieldID,
-		SourceColumn: col,
-		Score:        score,
-		AutoMatched:  false,
-	})
+	m.plan.Assignments = append(kept, mapper.ColumnMapping{TargetField: fieldID, SourceColumn: col, Score: score})
 }
 
 func (m *MapModel) removeAssignment(fieldID string) {
@@ -303,124 +299,25 @@ func (m *MapModel) removeAssignment(fieldID string) {
 	m.plan.Assignments = result
 }
 
-// candidatesFor returns all source columns ranked by Jaro-Winkler score
-// against the given field, for population of the dropdown.
+// candidatesFor ranks the file's columns against a field, as the mapper does.
 func (m MapModel) candidatesFor(fieldID string) []dropItem {
-	field := findFieldByID(m.cfg.FieldSchema, fieldID)
 	items := make([]dropItem, 0, len(m.plan.Columns))
 	for _, col := range m.plan.Columns {
-		score := jaroWinklerScore(strings.ToLower(fieldID), strings.ToLower(col))
-		if field != nil {
-			for _, alias := range field.Aliases {
-				s := jaroWinklerScore(strings.ToLower(alias), strings.ToLower(col))
-				if s > score {
-					score = s
-				}
-			}
-		}
-		items = append(items, dropItem{col: col, score: score})
-	}
-	// Sort by score descending
-	for i := 1; i < len(items); i++ {
-		for j := i; j > 0 && items[j].score > items[j-1].score; j-- {
-			items[j], items[j-1] = items[j-1], items[j]
+		if col != "" {
+			items = append(items, dropItem{col: col, score: mapper.Score(*m.cfg.Field(fieldID), col)})
 		}
 	}
+	sort.SliceStable(items, func(i, j int) bool { return items[i].score > items[j].score })
 	return items
 }
 
-func findFieldByID(fields []tenant.FieldDef, id string) *tenant.FieldDef {
-	for i := range fields {
-		if fields[i].ID == id {
-			return &fields[i]
-		}
-	}
-	return nil
-}
-
 func truncate(s string, n int) string {
-	if len(s) <= n {
+	r := []rune(s)
+	if len(r) <= n {
 		return s
 	}
-	return s[:n-1] + "…"
+	return string(r[:n-1]) + "…"
 }
 
-// jaroWinklerScore is a lightweight copy used for dropdown ranking.
-// The full implementation lives in the SDK mapper package.
-func jaroWinklerScore(s, t string) float64 {
-	if s == t {
-		return 1
-	}
-	sl, tl := len([]rune(s)), len([]rune(t))
-	if sl == 0 || tl == 0 {
-		return 0
-	}
-	maxDist := max(sl, tl)/2 - 1
-	if maxDist < 0 {
-		maxDist = 0
-	}
-	sm := make([]bool, sl)
-	tm := make([]bool, tl)
-	sr, tr := []rune(s), []rune(t)
-	matches := 0
-	for i := range sr {
-		lo := max(0, i-maxDist)
-		hi := min(tl-1, i+maxDist)
-		for j := lo; j <= hi; j++ {
-			if !tm[j] && sr[i] == tr[j] {
-				sm[i], tm[j] = true, true
-				matches++
-				break
-			}
-		}
-	}
-	if matches == 0 {
-		return 0
-	}
-	t2 := 0
-	k := 0
-	for i := range sr {
-		if !sm[i] {
-			continue
-		}
-		for !tm[k] {
-			k++
-		}
-		if sr[i] != tr[k] {
-			t2++
-		}
-		k++
-	}
-	jaro := (float64(matches)/float64(sl) +
-		float64(matches)/float64(tl) +
-		float64(matches-t2/2)/float64(matches)) / 3
-	prefix := 0
-	for i := 0; i < min(min(sl, tl), 4); i++ {
-		if sr[i] == tr[i] {
-			prefix++
-		} else {
-			break
-		}
-	}
-	return jaro + float64(prefix)*0.1*(1-jaro)
-}
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-// Result returns the final state after the TUI exits.
-// Call this on the model returned by tea.Program.Run().
-func (m MapModel) Result() MapResult {
-	return m.result
-}
+// Result is the outcome, read from the model that tea.Program.Run returns.
+func (m MapModel) Result() MapResult { return m.result }
