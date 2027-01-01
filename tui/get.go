@@ -8,6 +8,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/CathalByrneGit/corncrake-sdk/client"
 	"github.com/CathalByrneGit/corncrake-sdk/formatter"
 	"github.com/CathalByrneGit/corncrake-sdk/tenant"
 )
@@ -15,7 +16,7 @@ import (
 // GetModel is the bubbletea model for the submission viewer.
 // It shows a metadata panel on the left and a scrollable XML preview on the right.
 type GetModel struct {
-	result *tenant.GetResult
+	result *client.Record
 
 	// XML content — generated once on init
 	xmlContent string
@@ -34,7 +35,7 @@ type GetModel struct {
 }
 
 // NewGetModel creates the submission viewer TUI model.
-func NewGetModel(result *tenant.GetResult) GetModel {
+func NewGetModel(result *client.Record) GetModel {
 	// Pre-generate XML — cheap, done once
 	var xmlContent string
 	var xmlErr error
@@ -61,8 +62,8 @@ func (m GetModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		headerH := 6  // title + tabs + divider
-		footerH := 2  // status bar
+		headerH := 6 // title + tabs + divider
+		footerH := 2 // status bar
 		contentH := m.height - headerH - footerH
 		if contentH < 5 {
 			contentH = 5
@@ -122,19 +123,13 @@ func (m GetModel) View() string {
 
 	// Title bar
 	statusBadge := StyleBadgeOK.Render(" " + m.result.Status + " ")
-	b.WriteString(StyleTitle.Render("  EHECS Submission Viewer  "))
+	b.WriteString(StyleTitle.Render("  Submission Viewer  "))
 	b.WriteString(statusBadge)
-	b.WriteString(StyleSubtitle.Render(fmt.Sprintf(
-		"  %s  ·  Q%d %d  ·  %d employees",
-		m.result.SubmissionID[:8]+"…",
-		m.result.Quarter,
-		m.result.TaxYear,
-		m.result.EmployeeCount,
-	)))
+	b.WriteString(StyleSubtitle.Render(fmt.Sprintf("  %s  ·  %s", truncate(m.result.SubmissionID, 12), m.result.Period)))
 	b.WriteString("\n")
 
 	// Tab bar
-	tabs := []string{"1 Summary", "2 Employees", "3 XML"}
+	tabs := []string{"1 Summary", "2 Contents", "3 File"}
 	for i, tab := range tabs {
 		if i == m.activeTab {
 			b.WriteString(lipgloss.NewStyle().
@@ -171,7 +166,7 @@ func (m GetModel) activeContent() string {
 	case 0:
 		return m.renderSummary()
 	case 1:
-		return m.renderEmployees()
+		return m.renderContents()
 	case 2:
 		return m.renderXML()
 	}
@@ -184,16 +179,9 @@ func (m GetModel) renderSummary() string {
 
 	b.WriteString("\n")
 	b.WriteString(renderSectionHeader("Submission Details"))
-	b.WriteString(renderDetailKV("Submission ID", r.SubmissionID))
-	b.WriteString(renderDetailKV("Run Reference", r.RunReference))
-	b.WriteString(renderDetailKV("Holding Number", r.HoldingNumber))
-	b.WriteString(renderDetailKV("Period", fmt.Sprintf("Q%d %d", r.Quarter, r.TaxYear)))
-	b.WriteString(renderDetailKV("Return Type", r.ReturnType))
-	b.WriteString(renderDetailKV("Status", r.Status))
-	b.WriteString(renderDetailKV("Received At", r.ReceivedAt))
-	b.WriteString(renderDetailKV("Software Used", r.SoftwareUsed))
-	b.WriteString(renderDetailKV("Software Version", r.SoftwareVersion))
-	b.WriteString(renderDetailKV("Employee Count", fmt.Sprintf("%d", r.EmployeeCount)))
+	for _, kv := range Summary(r) {
+		b.WriteString(renderDetailKV(kv[0], kv[1]))
+	}
 
 	if len(r.Warnings) > 0 {
 		b.WriteString("\n")
@@ -214,63 +202,73 @@ func (m GetModel) renderSummary() string {
 	return b.String()
 }
 
-func (m GetModel) renderEmployees() string {
-	if m.result.Submission == nil || len(m.result.Submission.Employees) == 0 {
-		return StyleRowDim.Render("\n  No employee records available.\n")
+func (m GetModel) renderContents() string {
+	if m.result.Submission == nil {
+		return StyleRowDim.Render("\n  Nothing to show.\n")
 	}
+	return "\n  " + strings.Join(Contents(m.result.Submission), "\n  ") + "\n"
+}
 
-	var b strings.Builder
-	b.WriteString("\n")
+// Summary lists the facts about a stored return, as label and value.
+func Summary(r *client.Record) [][2]string {
+	out := [][2]string{
+		{"Submission ID", r.SubmissionID}, {"Run reference", r.RunReference}, {"Holding number", r.HoldingNumber},
+		{"Period", r.Period.String()}, {"Return type", r.ReturnType}, {"Status", r.Status},
+		{"Received", r.ReceivedAt.Format("2 January 2006 15:04 MST")}, {"Software", r.SoftwareUsed + " " + r.SoftwareVersion},
+	}
+	if r.Amends != "" {
+		out = append(out, [2]string{"Amends", r.Amends})
+	}
+	return out
+}
 
-	// Header row
-	b.WriteString(lipgloss.NewStyle().Foreground(colTeal).Bold(true).Render(
-		fmt.Sprintf("  %-14s  %-10s  %-12s  %-10s  %-10s  %s",
-			"PPSN", "EMP ID", "TYPE", "GROSS (€)", "HOURS", "PRSI (€)")))
-	b.WriteString("\n")
-	b.WriteString(StyleRowDim.Render("  " + strings.Repeat("─", 74)))
-	b.WriteString("\n")
-
-	for i, emp := range m.result.Submission.Employees {
-		row := fmt.Sprintf("  %-14s  %-10s  %-12s  %10.2f  %10.1f  %10.2f",
-			emp.PPSN,
-			truncate(emp.EmploymentID, 8),
-			emp.EmploymentType,
-			emp.GrossEarnings,
-			emp.BasicHours,
-			emp.EmployerPRSI,
-		)
-		if i%2 == 0 {
-			b.WriteString(StyleRowNormal.Render(row))
-		} else {
-			b.WriteString(StyleRowDim.Render(row))
+// Contents lists what a return holds: its details, figures and rows.
+func Contents(s *tenant.Submission) []string {
+	var out []string
+	cfg := tenant.Get(s.TenantID)
+	if cfg == nil {
+		return out
+	}
+	for _, d := range cfg.Info {
+		if v := s.Info[d.ID]; v != "" {
+			out = append(out, fmt.Sprintf("%-26s %s", d.ID, v))
 		}
-		b.WriteString("\n")
 	}
-
-	// Totals row
-	var totalGross, totalHours, totalPRSI float64
-	for _, emp := range m.result.Submission.Employees {
-		totalGross += emp.GrossEarnings
-		totalHours += emp.BasicHours
-		totalPRSI += emp.EmployerPRSI
+	zeros := 0
+	for _, k := range cfg.Totals {
+		if v, ok := s.Totals[k]; ok && v != 0 {
+			out = append(out, fmt.Sprintf("%-26s %14s", k, number(v)))
+		} else if ok {
+			zeros++
+		}
 	}
-	b.WriteString(StyleRowDim.Render("  " + strings.Repeat("─", 74)))
-	b.WriteString("\n")
-	b.WriteString(lipgloss.NewStyle().Foreground(colTeal).Render(
-		fmt.Sprintf("  %-14s  %-10s  %-12s  %10.2f  %10.1f  %10.2f",
-			fmt.Sprintf("TOTAL (%d)", len(m.result.Submission.Employees)),
-			"", "", totalGross, totalHours, totalPRSI)))
-	b.WriteString("\n")
-
-	return b.String()
+	if zeros > 0 {
+		out = append(out, fmt.Sprintf("(%d other figures are zero)", zeros))
+	}
+	if len(s.Records) > 0 {
+		cols, rows := recordTable(s)
+		line := ""
+		for _, c := range cols[1:] {
+			line += fmt.Sprintf("%-*s ", c.Width, c.Title)
+		}
+		out = append(out, line)
+		for _, r := range rows {
+			line = ""
+			for i, c := range cols[1:] {
+				line += fmt.Sprintf("%-*s ", c.Width, truncate(r[i+1], c.Width))
+			}
+			out = append(out, line)
+		}
+	}
+	return out
 }
 
 func (m GetModel) renderXML() string {
 	if m.xmlErr != nil {
-		return StyleScoreLow.Render(fmt.Sprintf("\n  Error generating XML: %v\n", m.xmlErr))
+		return StyleScoreLow.Render(fmt.Sprintf("\n  Error writing the file: %v\n", m.xmlErr))
 	}
 	if m.xmlContent == "" {
-		return StyleRowDim.Render("\n  No XML content available.\n")
+		return StyleRowDim.Render("\n  No file to show.\n")
 	}
 
 	var b strings.Builder

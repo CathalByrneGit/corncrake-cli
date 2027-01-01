@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/table"
@@ -55,78 +56,20 @@ type valItem struct {
 	detail  string
 }
 
+// What to look at for each code. These are suggestions, not the rules themselves.
 var explanations = map[string]string{
-	"OVERTIME_INCONSISTENCY": `Statutory rule (CSO Notes for Payroll Software Providers v4.0):
-
-If OvertimePay is greater than zero, the employee must have worked overtime
-hours in the quarter. A non-zero pay figure with zero hours suggests either:
-
-  • The overtime hours column was not mapped correctly
-  • The source system records overtime pay under a different column
-  • The pay figure includes non-overtime components that should be in Allowances
-
-Resolution: verify the OvertimeHours column mapping, or move the pay to
-the Allowances field if it is not strictly overtime compensation.`,
-
-	"EARNINGS_INCONSISTENCY": `Statutory rule (CSO Notes for Payroll Software Providers v4.0):
-
-GrossEarnings must be greater than or equal to OvertimePay, because
-GrossEarnings is defined as the total of BasicPay + OvertimePay + Allowances
-+ Bonuses + ShiftPremiums.
-
-A GrossEarnings value smaller than OvertimePay is arithmetically impossible
-under the EHECS definition.
-
-Resolution: check whether GrossEarnings in your source system is net of
-deductions rather than gross. EHECS requires the pre-deduction gross figure.`,
-
-	"HOURS_EXCEEDED": `Statutory rule (CSO Notes for Payroll Software Providers v4.0):
-
-BasicHours is capped at 2,184 hours per quarter.
-This derives from the maximum possible working week: 168 hours × 13 weeks.
-
-Exceeding this cap typically means:
-  • Hours are recorded in minutes rather than hours in the source system
-  • The figure is annual hours rather than quarterly hours
-  • The BasicHours column was matched to a cumulative YTD hours field
-
-Resolution: divide by 60 if source is in minutes, or by 4 if annual.`,
-
-	"INVALID_FORMAT": `Statutory rule (EHECS XML Schema v5):
-
-The PPSN (Personal Public Service Number) must match the format:
-  7 digits followed by 1 or 2 uppercase letters
-  Examples: 1234567A  •  9876543WA
-
-Common causes of format failures:
-  • Leading/trailing whitespace in the source file
-  • The field contains an internal employee ID rather than a PPSN
-  • Test/placeholder data in the source system
-
-Resolution: verify the PPSN column mapping. Use the --set flag to explicitly
-assign the correct column: --set "PPSN=pps_number"`,
-
-	"ZERO_EARNINGS": `Advisory (CSO Notes for Payroll Software Providers v4.0):
-
-An employee with zero GrossEarnings is unusual but valid in specific cases:
-  • Employee was on unpaid leave for the entire quarter
-  • Employee joined the enterprise at the end of the quarter
-  • Nil return for an employee who has since left
-
-If this is not intentional, check that the GrossEarnings column is mapped
-to the correct source field.`,
-
-	"ZERO_PRSI_FULL_TIME": `Advisory (CSO Notes for Payroll Software Providers v4.0):
-
-A full-time employee with zero EmployerPRSI is unusual. PRSI exemptions
-exist but are uncommon for standard full-time employment.
-
-Common causes:
-  • EmployerPRSI column is unmapped or mapped to the wrong field
-  • Employee is a proprietary director (Class S — no employer PRSI)
-  • Employee is below the PRSI earnings threshold for the quarter
-
-Verify the EmployerPRSI column mapping before submitting.`,
+	"UNREADABLE":             "The cell was not understood, and it was not guessed at. Correct it in the file, or check that the right column is mapped.",
+	"REQUIRED":               "A value is needed here. If the whole column is missing, map it with 'corncrake-cli map --set'.",
+	"MISSING_TOTAL":          "Headcounts come from start and leaving dates. Map those columns, or put the counts in the inputs file.",
+	"DUPLICATE_RECORD":       "The file should have one row per employment for the whole period. Add up weekly or monthly rows first.",
+	"OVERTIME_INCONSISTENCY": "Usually the overtime hours column is not mapped, or the pay is not really overtime and belongs under allowances.",
+	"HOURS_EXCEEDED":         "There are not that many hours in the period. The source may hold minutes, or hours for the year to date.",
+	"GROSS_MISMATCH":         "Gross pay is only a cross-check. A difference usually means a pay column is not mapped, or two are swapped.",
+	"ZERO_EARNINGS":          "This is right for someone on unpaid leave. Otherwise check the pay columns.",
+	"ZERO_PRSI_FULL_TIME":    "This can be right, for example for some company directors. Otherwise check the PRSI column.",
+	"ASSUMED_ZERO":           "These figures are reported as zero because nothing supplied them. If they are not zero, add a column or use the inputs file.",
+	"DECLARATION_INCOMPLETE": "Run 'corncrake-cli inputs', fill in the contact details and pass the file with --inputs.",
+	"SMALL_GROUP":            "With so few people, a published figure could let someone work out a colleague's pay.",
 }
 
 func explanationFor(code string) string {
@@ -142,7 +85,7 @@ func NewValidateModel(result tenant.ValidationResult, sub *tenant.Submission, fi
 	m := ValidateModel{
 		result:        result,
 		submission:    sub,
-		employeeCount: len(sub.Employees),
+		employeeCount: len(sub.Records),
 		filename:      filename,
 		showErrors:    true,
 		showWarnings:  true,
@@ -171,48 +114,18 @@ func (m *ValidateModel) rebuildItems() {
 		m.items = append(m.items, valItem{
 			kind:    kindPass,
 			code:    "ALL_CHECKS_PASSED",
-			message: fmt.Sprintf("All validation checks passed — %d employee record(s) ready", m.employeeCount),
+			message: fmt.Sprintf("All checks passed — %d row(s) ready", m.employeeCount),
 		})
 	}
 }
 
 // buildDataTable constructs the bubbles table from the submission employees.
 func (m *ValidateModel) buildDataTable() {
-	if m.submission == nil || len(m.submission.Employees) == 0 {
+	if m.submission == nil || len(m.submission.Records) == 0 {
 		return
 	}
 
-	w := m.width
-	if w < 60 {
-		w = 120
-	}
-
-	cols := []table.Column{
-		{Title: "PPSN", Width: 12},
-		{Title: "Emp ID", Width: 8},
-		{Title: "Type", Width: 11},
-		{Title: "Gross (€)", Width: 10},
-		{Title: "Basic (€)", Width: 10},
-		{Title: "OT Pay (€)", Width: 10},
-		{Title: "Hrs", Width: 7},
-		{Title: "OT Hrs", Width: 7},
-		{Title: "PRSI (€)", Width: 10},
-	}
-
-	rows := make([]table.Row, len(m.submission.Employees))
-	for i, emp := range m.submission.Employees {
-		rows[i] = table.Row{
-			emp.PPSN,
-			truncate(emp.EmploymentID, 6),
-			emp.EmploymentType,
-			fmt.Sprintf("%.2f", emp.GrossEarnings),
-			fmt.Sprintf("%.2f", emp.BasicPay),
-			fmt.Sprintf("%.2f", emp.OvertimePay),
-			fmt.Sprintf("%.1f", emp.BasicHours),
-			fmt.Sprintf("%.1f", emp.OvertimeHours),
-			fmt.Sprintf("%.2f", emp.EmployerPRSI),
-		}
-	}
+	cols, rows := recordTable(m.submission)
 
 	t := table.New(
 		table.WithColumns(cols),
@@ -347,7 +260,7 @@ func (m ValidateModel) View() string {
 
 	b.WriteString(StyleTitle.Render("  Validation Report  "))
 	b.WriteString(statusStyle.Render(" " + status + " "))
-	b.WriteString(StyleSubtitle.Render(fmt.Sprintf("  %s  ·  %d employees", m.filename, m.employeeCount)))
+	b.WriteString(StyleSubtitle.Render(fmt.Sprintf("  %s  ·  %d rows", m.filename, m.employeeCount)))
 	b.WriteString("\n")
 
 	// Tab bar
@@ -386,7 +299,7 @@ func (m ValidateModel) renderValidation() string {
 	summary := fmt.Sprintf("  %s  %s  %s",
 		StyleBadgeError.Render(fmt.Sprintf(" %d error(s) ", errs)),
 		StyleBadgeWarn.Render(fmt.Sprintf(" %d warning(s) ", warns)),
-		StyleBadgeOK.Render(fmt.Sprintf(" %d employee(s) ", m.employeeCount)),
+		StyleBadgeOK.Render(fmt.Sprintf(" %d row(s) ", m.employeeCount)),
 	)
 	b.WriteString(summary)
 	b.WriteString("\n\n")
@@ -400,8 +313,8 @@ func (m ValidateModel) renderValidation() string {
 }
 
 func (m ValidateModel) renderDataTable() string {
-	if m.submission == nil || len(m.submission.Employees) == 0 {
-		return StyleRowDim.Render("\n  No employee data available.\n")
+	if m.submission == nil || len(m.submission.Records) == 0 {
+		return StyleRowDim.Render("\n  No rows to show.\n")
 	}
 	if !m.tableReady || m.activeTab != 1 {
 		return ""
@@ -506,3 +419,40 @@ func (m ValidateModel) renderStatusBar() string {
 			KeyHint("q", "quit"),
 	)
 }
+
+// recordTable lays out the fields that hold any value, in the tenant's order.
+func recordTable(sub *tenant.Submission) ([]table.Column, []table.Row) {
+	cols := []table.Column{{Title: "Line", Width: 5}}
+	var fields []tenant.FieldDef
+	if cfg := tenant.Get(sub.TenantID); cfg != nil {
+		for _, f := range cfg.Fields {
+			for _, r := range sub.Records {
+				if r.Has(f.ID) {
+					fields = append(fields, f)
+					cols = append(cols, table.Column{Title: f.ID, Width: max(len(f.ID), 10)})
+					break
+				}
+			}
+		}
+	}
+	rows := make([]table.Row, len(sub.Records))
+	for i, r := range sub.Records {
+		rows[i] = table.Row{fmt.Sprint(r.Line)}
+		for _, f := range fields {
+			rows[i] = append(rows[i], cell(r, f))
+		}
+		for c, v := range rows[i] { // wide enough for the longest value, within reason
+			cols[c].Width = min(32, max(cols[c].Width, len([]rune(v))))
+		}
+	}
+	return cols, rows
+}
+
+func cell(r tenant.Record, f tenant.FieldDef) string {
+	if v, ok := r.Num[f.ID]; ok {
+		return number(v)
+	}
+	return r.Text[f.ID]
+}
+
+func number(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }

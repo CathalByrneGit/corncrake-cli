@@ -9,9 +9,10 @@ import (
 
 	"github.com/CathalByrneGit/corncrake-cli/tui"
 	ehecs "github.com/CathalByrneGit/corncrake-sdk"
+	"github.com/CathalByrneGit/corncrake-sdk/client"
 	"github.com/CathalByrneGit/corncrake-sdk/mapper"
 	"github.com/CathalByrneGit/corncrake-sdk/tenant"
-	_ "github.com/CathalByrneGit/corncrake-sdk/tenants/cso"
+	_ "github.com/CathalByrneGit/corncrake-sdk/tenants/all"
 )
 
 const tenantID = "cso-ehecs"
@@ -23,11 +24,11 @@ func TestMapModel_InitialRender(t *testing.T) {
 	m := tui.NewMapModel(plan, cfg, "mapping.json")
 	view := m.View()
 
-	if !strings.Contains(view, "EHECS Column Mapper") {
+	if !strings.Contains(view, "Column Mapper") {
 		t.Error("expected title in view")
 	}
-	if !strings.Contains(view, "PPSN") {
-		t.Error("expected PPSN field in view")
+	if !strings.Contains(view, "EmploymentID") {
+		t.Error("expected EmploymentID field in view")
 	}
 	if !strings.Contains(view, "GrossEarnings") {
 		t.Error("expected GrossEarnings field in view")
@@ -127,7 +128,7 @@ func TestValidateModel_PassView(t *testing.T) {
 
 func TestValidateModel_ErrorView(t *testing.T) {
 	result := tenant.ValidationResult{
-		LogicErrors: []tenant.ValidationItem{{
+		LogicErrors: []tenant.Issue{{
 			Code:    "OVERTIME_INCONSISTENCY",
 			Field:   "employees[0].overtimeHours",
 			Message: "OvertimePay > 0 but OvertimeHours = 0",
@@ -146,7 +147,7 @@ func TestValidateModel_ErrorView(t *testing.T) {
 
 func TestValidateModel_DetailPanel(t *testing.T) {
 	result := tenant.ValidationResult{
-		LogicErrors: []tenant.ValidationItem{{
+		LogicErrors: []tenant.Issue{{
 			Code:    "OVERTIME_INCONSISTENCY",
 			Field:   "employees[0].overtimeHours",
 			Message: "test error",
@@ -159,18 +160,18 @@ func TestValidateModel_DetailPanel(t *testing.T) {
 	m = updated.(tui.ValidateModel)
 
 	view := m.View()
-	// Should show statutory explanation
-	if !strings.Contains(view, "Statutory rule") {
-		t.Error("expected statutory explanation in detail panel")
+	// Should show explanation
+	if !strings.Contains(view, "overtime hours column") {
+		t.Error("expected explanation in detail panel")
 	}
 }
 
 func TestValidateModel_ToggleErrors(t *testing.T) {
 	result := tenant.ValidationResult{
-		LogicErrors: []tenant.ValidationItem{{
+		LogicErrors: []tenant.Issue{{
 			Code: "OVERTIME_INCONSISTENCY", Message: "test",
 		}},
-		Warnings: []tenant.ValidationItem{{
+		Warnings: []tenant.Issue{{
 			Code: "ZERO_EARNINGS", Message: "zero earnings",
 		}},
 	}
@@ -197,58 +198,47 @@ func TestValidateModel_Quit(t *testing.T) {
 
 // ── SubmitModel tests ─────────────────────────────────────────────────────────
 
-func TestSubmitModel_ConfirmView(t *testing.T) {
-	m := tui.NewSubmitModel("CSO123456", 1, 2026, "ORIGINAL", 42,
-		"payroll.csv", "https://api.cso.ie/ehecs/v1", nil)
-
-	view := m.View()
-	if !strings.Contains(view, "CSO123456") {
-		t.Error("expected holding number in view")
+func TestSubmitModel(t *testing.T) {
+	m := tui.NewSubmitModel(testGetResult().Submission, "payroll.csv", "https://returns.example.ie", nil)
+	for _, want := range []string{"EN0038909", "2026-Q1", "payroll.csv", "returns.example.ie"} {
+		if !strings.Contains(m.View(), want) {
+			t.Errorf("expected %q on the confirmation screen", want)
+		}
 	}
-	if !strings.Contains(view, "42") {
-		t.Error("expected employee count in view")
+	if _, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")}); cmd == nil {
+		t.Error("q should quit")
 	}
-	if !strings.Contains(view, "Q1 2026") {
-		t.Error("expected period in view")
+	if r, err := m.Result(); r != nil || err != nil {
+		t.Error("cancelling should leave no result")
 	}
-}
-
-func TestSubmitModel_CancelWithQ(t *testing.T) {
-	m := tui.NewSubmitModel("CSO123456", 1, 2026, "ORIGINAL", 5,
-		"payroll.csv", "https://api.cso.ie/ehecs/v1", nil)
-
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
-	if cmd == nil {
-		t.Error("expected quit command after 'q'")
-	}
-}
-
-func TestSubmitModel_SuccessView(t *testing.T) {
-	called := false
-	submitFn := func() (*tenant.SubmitResult, error) {
-		called = true
-		return &tenant.SubmitResult{
-			SubmissionID:  "test-sub-id",
-			RunReference:  "RUN-001",
-			Status:        "RECEIVED",
-			EmployeeCount: 5,
-		}, nil
-	}
-	m := tui.NewSubmitModel("CSO123456", 1, 2026, "ORIGINAL", 5,
-		"payroll.csv", "https://api.cso.ie/ehecs/v1", submitFn)
-
-	// Simulate the result coming back
-	updated, _ := m.Update(tui.TestSubmitResultMsg(
-		&tenant.SubmitResult{
-			SubmissionID: "test-sub-id", RunReference: "RUN-001",
-			Status: "RECEIVED", EmployeeCount: 5,
-		}, nil))
-	_ = called
+	updated, _ := m.Update(tui.TestSubmitResultMsg(&client.Receipt{SubmissionID: "test-sub-id", Status: "RECEIVED"}, nil))
 	m = updated.(tui.SubmitModel)
+	if r, _ := m.Result(); r == nil || !strings.Contains(m.View(), "test-sub-id") {
+		t.Error("expected the receipt")
+	}
+}
 
-	view := m.View()
-	if !strings.Contains(view, "test-sub-id") {
-		t.Error("expected submission ID in success view")
+// Choosing a column for a second field must take it from the first.
+func TestMapModel_ColumnIsUsedOnce(t *testing.T) {
+	plan, cfg := testPlan(t)
+	m := tui.NewMapModel(plan, cfg, "m.json")
+	press := func(k tea.KeyMsg) {
+		u, _ := m.Update(k)
+		m = u.(tui.MapModel)
+	}
+	for i := 0; i < len(plan.Columns); i++ { // give every field its top choice
+		press(tea.KeyMsg{Type: tea.KeyEnter})
+		press(tea.KeyMsg{Type: tea.KeyDown})
+		press(tea.KeyMsg{Type: tea.KeyEnter})
+		press(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	press(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+	seen := map[string]bool{}
+	for _, a := range m.Result().Plan.Assignments {
+		if seen[a.SourceColumn] {
+			t.Errorf("%q is used twice", a.SourceColumn)
+		}
+		seen[a.SourceColumn] = true
 	}
 }
 
@@ -277,10 +267,10 @@ func TestGetModel_SummaryTab(t *testing.T) {
 	m = updated.(tui.GetModel)
 
 	view := m.View()
-	if !strings.Contains(view, "EHECS Submission Viewer") {
+	if !strings.Contains(view, "Submission Viewer") {
 		t.Error("expected title in view")
 	}
-	if !strings.Contains(view, "CSO123456") {
+	if !strings.Contains(view, "EN0038909") {
 		t.Error("expected holding number in summary tab")
 	}
 	if !strings.Contains(view, "RECEIVED") {
@@ -288,39 +278,14 @@ func TestGetModel_SummaryTab(t *testing.T) {
 	}
 }
 
-func TestGetModel_EmployeesTab(t *testing.T) {
+func TestGetModel_ContentsAndFile(t *testing.T) {
 	m := tui.NewGetModel(testGetResult())
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
-	m = updated.(tui.GetModel)
-
-	// Switch to employees tab with "2"
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
-	m = updated.(tui.GetModel)
-
-	view := m.View()
-	if !strings.Contains(view, "1234567A") {
-		t.Error("expected PPSN in employees tab")
-	}
-	if !strings.Contains(view, "FULL_TIME") {
-		t.Error("expected employment type in employees tab")
-	}
-}
-
-func TestGetModel_XMLTab(t *testing.T) {
-	m := tui.NewGetModel(testGetResult())
-	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
-	m = updated.(tui.GetModel)
-
-	// Switch to XML tab with "3"
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
-	m = updated.(tui.GetModel)
-
-	view := m.View()
-	if !strings.Contains(view, "EHECSReturn") {
-		t.Error("expected XML content in XML tab")
-	}
-	if !strings.Contains(view, "cso.ie/ehecs/schema") {
-		t.Error("expected EHECS namespace in XML tab")
+	for key, want := range map[string]string{"2": "RegWgFtCl", "3": "<EHECS"} {
+		u, _ := updated.(tui.GetModel).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)})
+		if !strings.Contains(u.(tui.GetModel).View(), want) {
+			t.Errorf("tab %s should show %q", key, want)
+		}
 	}
 }
 
@@ -336,7 +301,7 @@ func TestGetModel_TabCycle(t *testing.T) {
 	}
 	view := m.View()
 	// After 3 tabs we should be back at summary (tab 0)
-	if !strings.Contains(view, "CSO123456") {
+	if !strings.Contains(view, "EN0038909") {
 		t.Error("expected to cycle back to summary tab")
 	}
 }
@@ -352,57 +317,31 @@ func TestGetModel_Quit(t *testing.T) {
 	}
 }
 
-func testGetResult() *tenant.GetResult {
-	sub := &tenant.Submission{
+func testGetResult() *client.Record {
+	return &client.Record{
+		Receipt:       client.Receipt{SubmissionID: "550e8400-e29b-41d4-a716-446655440000", RunReference: "RUN-1", Status: "RECEIVED"},
 		TenantID:      tenantID,
-		HoldingNumber: "CSO123456",
-		TaxYear:       2026,
-		Quarter:       1,
+		HoldingNumber: "EN0038909",
+		Period:        tenant.Quarter(2026, 1),
 		ReturnType:    "ORIGINAL",
-		Employees: []tenant.EmployeeRecord{{
-			PPSN:           "1234567A",
-			EmploymentID:   "EMP001",
-			OccupationCode: 4,
-			EmploymentType: "FULL_TIME",
-			GrossEarnings:  15250.00,
-			BasicPay:       14000.00,
-			OvertimePay:    1250.00,
-			BasicHours:     520.0,
-			OvertimeHours:  25.0,
-			EmployerPRSI:   1967.25,
-		}},
-	}
-	return &tenant.GetResult{
-		SubmissionID:  "550e8400-e29b-41d4-a716-446655440000",
-		RunReference:  "RUN-2026-Q1-abc123",
-		HoldingNumber: "CSO123456",
-		TaxYear:       2026,
-		Quarter:       1,
-		ReturnType:    "ORIGINAL",
-		Status:        "RECEIVED",
-		ReceivedAt:    "2026-04-14T10:23:11Z",
-		SoftwareUsed:  "corncrake-cli",
-		EmployeeCount: 1,
-		Submission:    sub,
+		Submission: &tenant.Submission{TenantID: tenantID, HoldingNumber: "EN0038909", Period: tenant.Quarter(2026, 1), ReturnType: "ORIGINAL",
+			Totals: map[string]float64{"RegWgFtCl": 14000}},
 	}
 }
 
-// testValidateSub creates a minimal Submission with n employees for validator TUI tests.
 func testValidateSub(n int) *tenant.Submission {
-	sub := &tenant.Submission{
-		TenantID:      tenantID,
-		HoldingNumber: "CSO123456",
-		TaxYear:       2026,
-		Quarter:       1,
-		ReturnType:    "ORIGINAL",
-	}
+	sub := &tenant.Submission{TenantID: tenantID, HoldingNumber: "EN0038909", Period: tenant.Quarter(2026, 1), ReturnType: "ORIGINAL"}
 	for i := 0; i < n; i++ {
-		sub.Employees = append(sub.Employees, tenant.EmployeeRecord{
-			PPSN:           fmt.Sprintf("%07dA", i+1234567),
-			EmploymentID:   fmt.Sprintf("EMP%03d", i+1),
-			OccupationCode: 4, EmploymentType: "FULL_TIME",
-			GrossEarnings: 15000, BasicPay: 15000, BasicHours: 520, EmployerPRSI: 1935,
-		})
+		sub.Records = append(sub.Records, tenant.NewRecord(map[string]any{"EmploymentID": fmt.Sprintf("EMP%03d", i+1), "BasicPay": 15000}))
 	}
 	return sub
+}
+
+func TestValidateModel_DataTab(t *testing.T) {
+	m := tui.NewValidateModel(tenant.ValidationResult{}, testValidateSub(2), "payroll.csv")
+	u, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	u, _ = u.(tui.ValidateModel).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
+	if v := u.(tui.ValidateModel).View(); !strings.Contains(v, "EMP002") || !strings.Contains(v, "15000") {
+		t.Errorf("rows missing: %s", v)
+	}
 }

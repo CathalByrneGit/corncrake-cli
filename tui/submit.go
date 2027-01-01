@@ -8,30 +8,25 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/CathalByrneGit/corncrake-sdk/client"
 	"github.com/CathalByrneGit/corncrake-sdk/tenant"
 )
 
 // SubmitFunc is the function that performs the actual submission.
 // It runs in a goroutine and sends a submitResultMsg when complete.
-type SubmitFunc func() (*tenant.SubmitResult, error)
+type SubmitFunc func() (*client.Receipt, error)
 
 // SubmitModel is the bubbletea model for the submit confirmation screen.
 type SubmitModel struct {
-	// Submission details shown in the summary
-	holdingNumber string
-	quarter       int
-	year          int
-	returnType    string
-	employeeCount int
-	filename      string
-	apiURL        string
+	ret              *tenant.Submission
+	filename, apiURL string
 
 	// Workflow state
-	state       submitState
-	spinner     spinner.Model
-	submitFn    SubmitFunc
-	result      *tenant.SubmitResult
-	submitErr   error
+	state     submitState
+	spinner   spinner.Model
+	submitFn  SubmitFunc
+	result    *client.Receipt
+	submitErr error
 
 	width  int
 	height int
@@ -48,33 +43,20 @@ const (
 
 // Messages sent back to the Update loop
 type submitResultMsg struct {
-	result *tenant.SubmitResult
+	result *client.Receipt
 	err    error
 }
 
 // NewSubmitModel creates the submit confirmation TUI model.
-func NewSubmitModel(
-	holdingNumber string, quarter, year int, returnType string,
-	employeeCount int, filename, apiURL string,
-	submitFn SubmitFunc,
-) SubmitModel {
+func NewSubmitModel(ret *tenant.Submission, filename, apiURL string, submitFn SubmitFunc) SubmitModel {
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
 	sp.Style = StyleSpinner
-
-	return SubmitModel{
-		holdingNumber: holdingNumber,
-		quarter:       quarter,
-		year:          year,
-		returnType:    returnType,
-		employeeCount: employeeCount,
-		filename:      filename,
-		apiURL:        apiURL,
-		state:         stateConfirm,
-		spinner:       sp,
-		submitFn:      submitFn,
-	}
+	return SubmitModel{ret: ret, filename: filename, apiURL: apiURL, state: stateConfirm, spinner: sp, submitFn: submitFn}
 }
+
+// Result is what happened: a receipt, an error, or neither if the user cancelled.
+func (m SubmitModel) Result() (*client.Receipt, error) { return m.result, m.submitErr }
 
 func (m SubmitModel) Init() tea.Cmd {
 	return m.spinner.Tick
@@ -129,7 +111,7 @@ func (m SubmitModel) doSubmit() tea.Cmd {
 func (m SubmitModel) View() string {
 	var b strings.Builder
 
-	b.WriteString(StyleTitle.Render("  EHECS Submission"))
+	b.WriteString(StyleTitle.Render("  Submit return"))
 	b.WriteString("\n\n")
 
 	switch m.state {
@@ -160,7 +142,6 @@ func (m SubmitModel) View() string {
 			b.WriteString(renderKV("Submission ID", m.result.SubmissionID))
 			b.WriteString(renderKV("Run reference", m.result.RunReference))
 			b.WriteString(renderKV("Status", m.result.Status))
-			b.WriteString(renderKV("Employees", fmt.Sprintf("%d", m.result.EmployeeCount)))
 			if len(m.result.Warnings) > 0 {
 				b.WriteString("\n")
 				b.WriteString(StyleBadgeWarn.Render(
@@ -189,10 +170,15 @@ func (m SubmitModel) renderSummary() string {
 	w := 52
 	content := strings.Builder{}
 	content.WriteString(renderKV("File", m.filename))
-	content.WriteString(renderKV("Holding number", m.holdingNumber))
-	content.WriteString(renderKV("Period", fmt.Sprintf("Q%d %d", m.quarter, m.year)))
-	content.WriteString(renderKV("Return type", m.returnType))
-	content.WriteString(renderKV("Employees", fmt.Sprintf("%d", m.employeeCount)))
+	content.WriteString(renderKV("Return", m.ret.TenantID))
+	content.WriteString(renderKV("Holding number", m.ret.HoldingNumber))
+	content.WriteString(renderKV("Period", m.ret.Period.String()))
+	content.WriteString(renderKV("Return type", m.ret.ReturnType))
+	if n := len(m.ret.Records); n > 0 {
+		content.WriteString(renderKV("Rows", fmt.Sprint(n)))
+	} else {
+		content.WriteString(renderKV("Figures", fmt.Sprint(len(m.ret.Totals))))
+	}
 	content.WriteString(renderKV("API", m.apiURL))
 	return StylePanel.Width(w).Render(content.String())
 }
@@ -204,6 +190,6 @@ func renderKV(k, v string) string {
 
 // TestSubmitResultMsg is a test helper that creates a submitResultMsg for use
 // in unit tests without going through the real HTTP path.
-func TestSubmitResultMsg(result *tenant.SubmitResult, err error) tea.Msg {
+func TestSubmitResultMsg(result *client.Receipt, err error) tea.Msg {
 	return submitResultMsg{result: result, err: err}
 }

@@ -1,275 +1,88 @@
 # corncrake-cli
 
-[![CI](https://github.com/CathalByrneGit/corncrake-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/CathalByrneGit/corncrake-cli/actions)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+Turns a payroll or expenses export into a statutory return. It maps your
+columns, checks every row, works out the figures, and writes the agency's file or
+sends the return to a [Corncrake](https://github.com/CathalByrneGit/corncrake) server.
 
-Terminal tool for mapping, validating, formatting, and submitting statutory survey returns.
+> Independent open-source project. Not affiliated with or endorsed by the CSO,
+> Revenue or any government department. Check the output against the agency's
+> own guidance before filing.
 
-Ships with support for the **CSO EHECS** survey. Works with any tenant registered in the SDK. A single static binary — no installation, no runtime, no dependencies.
+| `--tenant` | Return | Output |
+|---|---|---|
+| `cso-ehecs` (default) | CSO Earnings, Hours and Employment Costs Survey | XML, totals only |
+| `revenue-err` | Revenue Enhanced Reporting Requirements | JSON for ROS file upload |
+| `ie-gender-pay-gap` | Gender pay gap figures | JSON report, percentages only |
 
-> Independent open-source project. Not affiliated with or endorsed by the CSO.
-
-Part of the [Corncrake toolchain](#ecosystem).
-
----
+Input can be CSV, TSV or `.xlsx` (first visible sheet).
 
 ## Install
 
 ```bash
-git clone https://github.com/CathalByrneGit/corncrake-cli.git
-cd corncrake-cli
-# Development — keep debug info, easier to diagnose crashes
-go build -o corncrake-cli .
-
-# Production / CI release artifact — strip it
-go build -ldflags="-s -w" -o corncrake-cli .
+go install github.com/CathalByrneGit/corncrake-cli@latest
 ```
 
-Cross-compile:
-```bash
-GOOS=windows GOARCH=amd64 go build -o corncrake-cli.exe .
-GOOS=darwin  GOARCH=arm64 go build -o corncrake-cli-mac .
-```
-
----
-
-## Commands
-
-```
-corncrake-cli <command> [flags]
-
-  map       Auto-map CSV columns to survey fields
-  validate  Validate a CSV against schema and statutory rules
-  submit    Validate and submit to the API — or produce XML
-  export    Convert a mapped CSV directly to XML
-  get       Fetch a previously submitted return from the API
-  tenants   List registered survey schemes
-```
-
----
-
-## Typical workflow
-
-### Step 1 — Map your columns
+## Use
 
 ```bash
-corncrake-cli map payroll_q1.csv
+# 1. Match columns to fields. Check the result; fix with --set or --interactive.
+corncrake-cli map payroll.xlsx --set BasicPay=salary_q1
+
+# 2. Fill in what payroll does not hold: company, contact, vacancies.
+corncrake-cli inputs
+
+# 3. Check.
+corncrake-cli validate payroll.xlsx --holding EN0038909 --period 2026-Q1 --inputs inputs.json
+
+# 4. Write the file, to upload yourself.
+corncrake-cli export payroll.xlsx --holding EN0038909 --period 2026-Q1 --inputs inputs.json
 ```
 
-Reads your CSV headers, uses Jaro-Winkler fuzzy matching to assign source columns to target fields, saves `mapping.json`.
+EHECS needs one row per employment for the quarter. Headcounts come from start and
+leaving dates; without those columns, put the headcounts in `inputs.json`.
 
-Fix unmapped fields:
-```bash
-corncrake-cli map payroll_q1.csv --set "OccupationCode=job_code"
-```
+`corncrake-cli tenants --verbose` lists every field. `--help` works on each command.
 
-Interactive TUI mapper:
-```bash
-corncrake-cli map payroll_q1.csv --interactive
-```
+### Sending to a Corncrake server
 
----
-
-### Step 2 — Validate
-
-```bash
-corncrake-cli validate payroll_q1.csv \
-  --mapping mapping.json \
-  --holding CSO123456 --quarter 1 --year 2026
-```
-
-Exit code `0` = valid, `1` = errors. Suitable for CI pipelines.
-
-Interactive report with statutory rule explanations:
-```bash
-corncrake-cli validate payroll_q1.csv --mapping mapping.json \
-  --holding CSO123456 --quarter 1 --year 2026 --interactive
-```
-
----
-
-### Step 3 — Submit or export
-
-**Submit to the API:**
-```bash
-corncrake-cli submit payroll_q1.csv \
-  --mapping mapping.json \
-  --holding CSO123456 --quarter 1 --year 2026 \
-  --token $CORNCRAKE_TOKEN
-```
-
-**Produce XML instead** (no token required, backwards compatible with lodgedata.cso.ie):
-```bash
-corncrake-cli submit payroll_q1.csv \
-  --mapping mapping.json \
-  --holding CSO123456 --quarter 1 --year 2026 \
-  --xml
-```
-
-**XML to stdout:**
-```bash
-corncrake-cli submit payroll_q1.csv --mapping mapping.json \
-  --holding CSO123456 --quarter 1 --year 2026 \
-  --xml --xml-out -
-```
-
-**Interactive TUI confirmation:**
-```bash
-corncrake-cli submit payroll_q1.csv --mapping mapping.json \
-  --holding CSO123456 --quarter 1 --year 2026 \
-  --token $CORNCRAKE_TOKEN --interactive
-```
-
-**Dry run — validate only:**
-```bash
-corncrake-cli submit payroll_q1.csv --mapping mapping.json \
-  --holding CSO123456 --quarter 1 --year 2026 --dry-run
-```
-
----
-
-### Fetch a previous submission
-
-**Human-readable summary (default):**
-```bash
-corncrake-cli get \
-  --submission 550e8400-e29b-41d4-a716-446655440000 \
-  --holding CSO123456 --year 2026 --quarter 1 \
-  --run RUN-2026-Q1-abc12345 \
-  --token $CORNCRAKE_TOKEN
-```
-
-**Target a specific environment:**
-```bash
-# Local
-corncrake-cli get --submission <id> ... --token $CORNCRAKE_TOKEN \
-  --api-url http://localhost:3000
-
-# PIT
-corncrake-cli get --submission <id> ... --token $CORNCRAKE_TOKEN \
-  --api-url https://api-pit.cso.ie/corncrake/v1
-```
-
-**Also export as XML:**
-```bash
-corncrake-cli get --submission <id> ... --token $CORNCRAKE_TOKEN --xml
-```
-
-**Interactive three-tab viewer (summary / employees / XML):**
-```bash
-corncrake-cli get --submission <id> ... --token $CORNCRAKE_TOKEN --interactive
-```
-
----
-
-## Command reference
-
-### `submit`
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--mapping` | `mapping.json` | Mapping file |
-| `--holding` | | **(required)** |
-| `--quarter` | | **(required)** |
-| `--year` | | **(required)** |
-| `--return-type` | `ORIGINAL` | `ORIGINAL` or `AMENDED` |
-| `--token` | `$CORNCRAKE_TOKEN` | Not required with `--xml` |
-| `--xml` | | Produce XML instead of submitting |
-| `--xml-out` | `EHECS_Q<n>_<year>.xml` | XML path (`-` for stdout) |
-| `--dry-run` | | Validate only, no output |
-| `--interactive` | | TUI confirmation screen |
-| `--api-url` | production | Override for PIT environment |
-
-### `get`
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--submission` | | UUID **(required)** |
-| `--holding` | | **(required)** |
-| `--year` | | **(required)** |
-| `--quarter` | | **(required)** |
-| `--run` | | Run reference **(required)** |
-| `--token` | `$CORNCRAKE_TOKEN` | **(required)** |
-| `--xml` | | Also export as XML |
-| `--xml-out` | `<id>.xml` | XML path (`-` for stdout) |
-| `--interactive` | | TUI three-tab viewer |
-| `--api-url` | production | Override API base URL (local or PIT) |
----
-
-## Interactive TUI screens
-
-All activated with `--interactive`. Non-interactive mode is unchanged for CI/scripting.
-
-**Mapper** — full-screen table, colour-coded match scores, ranked dropdown per field. `↑↓` navigate · `enter` edit · `d` clear · `s` save.
-
-**Validator** — scrollable PASS/WARN/FAIL list. `enter` expands a detail panel with the statutory rule in plain English and common root causes. `e`/`w` toggle filters.
-
-**Submit** — confirmation screen with submission summary before the POST fires. Spinner while in flight, submission ID on success.
-
-**Get** — three tabs: Summary (metadata KV), Employees (tabular with totals), XML (syntax coloured). `1`/`2`/`3` or `Tab` to switch · `↑↓`/`PgUp`/`PgDn` to scroll.
-
----
-
-## Authentication
-
-The `submit` and `get` commands require a Bearer JWT tied to your organisation's holding number.
+CSO and Revenue do not run one; this is for a server you or your provider runs.
 
 ```bash
-export CORNCRAKE_TOKEN="eyJhbGci..."
-corncrake-cli submit payroll.csv --mapping mapping.json \
-  --holding CSO123456 --quarter 1 --year 2026
+export CORNCRAKE_API_URL=https://returns.example.ie/corncrake/v1
+export CORNCRAKE_TOKEN=...
+corncrake-cli submit payroll.xlsx --holding EN0038909 --period 2026-Q1 --inputs inputs.json
+
+# correct it later
+corncrake-cli submit fixed.xlsx ... --amends <submission ID>
+
+# read it back, or see the original and its amendments
+corncrake-cli get --holding EN0038909 --period 2026-Q1 --run <run> --submission <ID> [--history]
 ```
 
-Token is **not required** for `--xml`, `--dry-run`, `map`, `validate`, or `export`.
+If a send is cut off, the message gives the `--submission-id` and `--run` to
+repeat. Using them again cannot file the return twice.
 
-Contact **ehecs@cso.ie** to request a token.
+### Good to know
 
----
+- Columns are found by name, so their order does not matter.
+- A cell that cannot be read (`N/A`, `15.250,00`) stops the return and names the line.
+- For EHECS and gender pay gap, rows are added up on your computer and never sent.
+- Exported files can be read only by you. ERR files contain PPSNs.
+- Exit code 0 means success, 1 means a problem.
 
-## API environments
+## Moving from version 1
 
-| Environment | URL |
-|-------------|-----|
-| Production | `https://api.cso.ie/corncrake/v1` |
-| PIT (testing) | `https://api-pit.cso.ie/corncrake/v1` |
+`--quarter 1 --year 2026` still works; `--period 2026-Q1` is the same. Make a new
+mapping file: some EHECS fields have changed, and PPSN is no longer used. `submit`
+and `get` need a server address.
 
----
-
-## Project structure
-
-```
-corncrake-cli/
-├── main.go
-├── cmd/
-│   ├── map.go       validate.go       submit.go
-│   ├── export.go    get.go            tenants.go
-│   └── helpers.go
-└── tui/
-    ├── styles.go    mapper.go         validator.go
-    ├── submit.go    get.go            tui_test.go
-```
-
----
-
-## Testing
+## Tests
 
 ```bash
-go test ./...        # 29 tests
-go test -race ./...
+go test ./...
+scripts/e2e.sh ../corncrake   # the real command line against the real server
 ```
-
----
-
-## Ecosystem
-
-| Repo | Description |
-|------|-------------|
-| [`corncrake`](https://github.com/CathalByrneGit/corncrake) | REST API server |
-| [`corncrake-sdk`](https://github.com/CathalByrneGit/corncrake-sdk) | Go library |
-| [`corncrake-cli`](https://github.com/CathalByrneGit/corncrake-cli) | This tool |
-
----
 
 ## Licence
 
-MIT — Independent open-source project, not affiliated with the CSO.
+MIT

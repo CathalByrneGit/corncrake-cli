@@ -1,0 +1,30 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test -race ./...
+  end-to-end:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      # The server version this release of the command line works with.
+      - run: |
+          git clone -q https://github.com/CathalByrneGit/corncrake "$RUNNER_TEMP/corncrake"
+          git -C "$RUNNER_TEMP/corncrake" checkout -q "$(cat e2e/server-version)"
+      - run: scripts/e2e.sh "$RUNNER_TEMP/corncrake"

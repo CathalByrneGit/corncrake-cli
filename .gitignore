@@ -1,0 +1,6 @@
+/corncrake-cli
+/corncrake-cli.exe
+# Files made while preparing a return
+mapping.json
+inputs.json
+*.xml
